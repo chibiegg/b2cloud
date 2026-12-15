@@ -13,6 +13,73 @@ from b2cloud.exceptions import B2CloudError, LoginError
 # データキャッシュ用
 CACHE = {}
 
+_YBM_PORTAL = 'https://bmypage.kuronekoyamato.co.jp'
+_B2_DEFAULT_ORIGIN = 'https://newb2web.kuronekoyamato.co.jp'
+_B2_HOST = re.compile(r'newb2web(?:-s[0-9]+)?\.kuronekoyamato\.co\.jp')
+
+
+class _YamatoSession(requests.Session):
+    b2_origin = _B2_DEFAULT_ORIGIN
+
+    def request(self, method, url, **kwargs):
+        # Route the existing B2 endpoints through the host selected at login.
+        if self.b2_origin != _B2_DEFAULT_ORIGIN and url.startswith(_B2_DEFAULT_ORIGIN + '/'):
+            url = self.b2_origin + url.removeprefix(_B2_DEFAULT_ORIGIN)
+            if kwargs.get('headers'):
+                headers = requests.structures.CaseInsensitiveDict(kwargs['headers'])
+                for name in ('Origin', 'Referer'):
+                    value = headers.get(name)
+                    if value == _B2_DEFAULT_ORIGIN or (isinstance(value, str) and value.startswith(_B2_DEFAULT_ORIGIN + '/')):
+                        headers[name] = self.b2_origin + value.removeprefix(_B2_DEFAULT_ORIGIN)
+                kwargs['headers'] = headers
+        return super().request(method, url, **kwargs)
+
+
+def _b2_origin(url):
+    if isinstance(url, str):
+        target = urllib.parse.urlsplit(url)
+        if target.scheme == 'https' and _B2_HOST.fullmatch(target.netloc):
+            return f'https://{target.netloc}'
+    return None
+
+
+def _open_b2cloud(session, portal_response):
+    try:
+        discovery = session.post(f'{_YBM_PORTAL}/bmypage/ME0002.json', data={'serviceId': '06'}, headers={
+            'Origin': _YBM_PORTAL,
+            'Referer': portal_response.url.split('?', 1)[0],
+            'X-Requested-With': 'XMLHttpRequest',
+        }, timeout=30)
+        discovery.raise_for_status()
+        service = discovery.json()
+        if not isinstance(service, dict):
+            raise LoginError('B2クラウドのサービス情報が不正です。')
+        if service.get('server_status') == 'maintenance':
+            raise LoginError('B2クラウドはメンテナンス中です。')
+        if service.get('accessible') == '0':
+            raise LoginError('このアカウントではB2クラウドを利用できません。')
+        url = service.get('serviceUrl')
+        if not _b2_origin(url):
+            raise LoginError('B2クラウドの接続先が不正です。')
+
+        params = {}
+        if service.get('loginRelationType') in ('2', '3'):
+            portal_session = service.get('bmypagesession')
+            if not isinstance(portal_session, str) or not portal_session:
+                raise LoginError('B2クラウドのログイン連携情報がありません。')
+            params['bmypagesession'] = portal_session
+        launch = session.get(url, params=params, timeout=30)
+        launch.raise_for_status()
+        origin = _b2_origin(launch.url)
+        if not origin:
+            raise LoginError('B2クラウドへのログイン連携に失敗しました。')
+        session.b2_origin = origin
+    except requests.RequestException as error:
+        status = f' (HTTP {error.response.status_code})' if error.response is not None else ''
+        raise LoginError(f'B2クラウドへのログイン連携に失敗しました{status}。') from None
+    except ValueError:
+        raise LoginError('B2クラウドのサービス情報が不正です。') from None
+
 
 def login(customer_code:str, customer_password:str, customer_cls_cocde='', login_user_id='', target='b2cloud')->requests.Session:
     '''
@@ -26,7 +93,7 @@ def login(customer_code:str, customer_password:str, customer_cls_cocde='', login
         requests.Session
     '''
 
-    session = requests.Session()
+    session = _YamatoSession()
     session.mount("https://", HTTPSAdapter())
     data = {
         'quickLoginCheckH': '',
@@ -47,8 +114,11 @@ def login(customer_code:str, customer_password:str, customer_cls_cocde='', login
     uels = html.xpath('//*[@id="ybmHeaderUserName"]')
     if response.status_code == 200 and len(uels) > 0:
         if not target or target == 'b2cloud':
-            # B2Cloudに遷移
-            session.get('https://newb2web.kuronekoyamato.co.jp/b2/d/_html/index.html?oauth&call_service_code=A')
+            try:
+                _open_b2cloud(session, response)
+            except LoginError:
+                session.close()
+                raise
         elif target == 'webseikyu':
             # Web請求に移動
             querystr = urllib.parse.urlparse(response.url).query
@@ -508,8 +578,9 @@ def __compress_feed(session, feed):
         配送状況更新用のtemplateを生成する(javascriptの解析して実装)
         """
         # キャッシュがある場合は、キャッシュを返す
-        if 'template' in CACHE:
-            return CACHE['template']
+        cache_key = ('template', getattr(session, 'b2_origin', _B2_DEFAULT_ORIGIN))
+        if cache_key in CACHE:
+            return CACHE[cache_key]
 
         def list2dict(fields):
             for x in fields:
@@ -542,7 +613,7 @@ def __compress_feed(session, feed):
             ]
         fields.extend(response.text.split('\n'))
         ret = list2dict(fields)
-        CACHE['template'] = ret
+        CACHE[cache_key] = ret
         return ret
 
 
