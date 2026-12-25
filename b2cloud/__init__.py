@@ -7,12 +7,15 @@ import urllib.parse
 import lxml.html
 import requests
 
-from b2cloud.adapters import HTTPSAdapter
 from b2cloud.exceptions import B2CloudError, LoginError
 
 # データキャッシュ用
 CACHE = {}
 
+_DEFAULT_USER_AGENT = (
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
+)
 _YBM_PORTAL = 'https://bmypage.kuronekoyamato.co.jp'
 _B2_DEFAULT_ORIGIN = 'https://newb2web.kuronekoyamato.co.jp'
 _B2_HOST = re.compile(r'newb2web(?:-s[0-9]+)?\.kuronekoyamato\.co\.jp')
@@ -81,20 +84,35 @@ def _open_b2cloud(session, portal_response):
         raise LoginError('B2クラウドのサービス情報が不正です。') from None
 
 
-def login(customer_code:str, customer_password:str, customer_cls_cocde='', login_user_id='', target='b2cloud')->requests.Session:
-    '''
-    ヤマトビジネスメンバーにログインして、B2クラウドに遷移したsessionを返す
+def _portal_login_headers(session, user_agent):
+    # The portal home redirects to the form via HTML meta refresh, not HTTP.
+    home = f'{_YBM_PORTAL}/bmypage/'
+    form = home + 'servlet/jp.co.kuronekoyamato.wur.hmp.servlet.user.HMPLGI0010JspServlet'
+    session.headers.update({'User-Agent': user_agent or _DEFAULT_USER_AGENT, 'Accept-Language': 'ja-JP'})
+    navigation = {
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Upgrade-Insecure-Requests': '1',
+        'Sec-Fetch-Dest': 'document',
+        'Sec-Fetch-Mode': 'navigate',
+        'Sec-Fetch-User': '?1',
+    }
+    session.get(home, headers={**navigation, 'Sec-Fetch-Site': 'none'}, timeout=30).raise_for_status()
+    session.get(form, headers={
+        **navigation, 'Referer': home, 'Sec-Fetch-Site': 'same-origin',
+    }, timeout=30).raise_for_status()
+    return {
+        **navigation, 'Origin': _YBM_PORTAL, 'Referer': _YBM_PORTAL + '/', 'Sec-Fetch-Site': 'same-site',
+    }
 
-    Args:
-        _id:ログインID
-        _pw:ログインパスワード
 
-    Returns:
-        requests.Session
-    '''
+def login(customer_code: str, customer_password: str, customer_cls_cocde='', login_user_id='',
+          target='b2cloud', *, user_agent=None) -> requests.Session:
+    """
+    ヤマトビジネスメンバーズにログインし、指定サービスへ遷移したセッションを返す。
 
-    session = _YamatoSession()
-    session.mount("https://", HTTPSAdapter())
+    ログイン画面でCookieを取得し、以降も同じUser-Agentを使う。
+    user_agent には呼び出し元ブラウザのUser-Agentを指定できる。
+    """
     data = {
         'quickLoginCheckH': '',
         'BTN_NM': 'LOGIN',
@@ -106,19 +124,22 @@ def login(customer_code:str, customer_password:str, customer_cls_cocde='', login
         'quickLoginCheck': ''
     }
     url = 'https://bmypageapi.kuronekoyamato.co.jp/bmypageapi/login'
-    response = session.post(url, data=data)
-    response.raise_for_status()
-    response.encoding = 'shift-jis'
-    # ログインに成功すればユーザー情報が取得される
-    html = lxml.html.fromstring(response.content)
-    uels = html.xpath('//*[@id="ybmHeaderUserName"]')
-    if response.status_code == 200 and len(uels) > 0:
+    session = _YamatoSession()
+    try:
+        headers = _portal_login_headers(session, user_agent)
+        response = session.post(url, data=data, headers=headers, timeout=30)
+        response.raise_for_status()
+        response.encoding = 'shift-jis'
+        if response.status_code != 200 or not lxml.html.fromstring(response.content).xpath('//*[@id="ybmHeaderUserName"]'):
+            raise LoginError('ログインに失敗しました。')
         if not target or target == 'b2cloud':
-            try:
-                _open_b2cloud(session, response)
-            except LoginError:
-                session.close()
-                raise
+            _open_b2cloud(session, response)
+            session.headers.update({
+                'Referer': f'{session.b2_origin}/b2/',
+                'Sec-Fetch-Site': 'same-origin',
+                'Sec-Fetch-Mode': 'cors',
+                'Sec-Fetch-Dest': 'empty',
+            })
         elif target == 'webseikyu':
             # Web請求に移動
             querystr = urllib.parse.urlparse(response.url).query
@@ -126,7 +147,9 @@ def login(customer_code:str, customer_password:str, customer_cls_cocde='', login
             url = "https://webseikyu.kuronekoyamato.co.jp/seikyu/index.jsp?bmypagesession={}".format(query["bmypagesession"][0])
             session.get(url)
         return session
-    raise LoginError('ログインに失敗しました。')
+    except Exception:
+        session.close()
+        raise
 
 
 def get_history(session:requests.Session, params:dict):
