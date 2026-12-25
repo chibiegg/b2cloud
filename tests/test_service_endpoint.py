@@ -71,3 +71,56 @@ def test_webseikyu_still_uses_its_own_login_flow():
             pass
     assert request.call_count == 2
     assert request.call_args.args == ('GET', url)
+
+
+def test_browser_login_carries_yamato_cookies_and_user_agent_through_pdf_download():
+    from email.message import Message
+    from types import SimpleNamespace
+
+    def reply(url, body, cookie):
+        result = response(url, body)
+        headers = Message()
+        headers['Set-Cookie'] = f'{cookie}; Domain=.kuronekoyamato.co.jp; Path=/; Secure'
+        result.raw = SimpleNamespace(_original_response=SimpleNamespace(msg=headers))
+        return result
+
+    home = PORTAL + '/bmypage/'
+    form = home + 'servlet/jp.co.kuronekoyamato.wur.hmp.servlet.user.HMPLGI0010JspServlet'
+    api = 'https://bmypageapi.kuronekoyamato.co.jp/bmypageapi/login'
+    pdf = SHARD + '/b2/p/B2_OKURIJYO'
+    responses = [
+        reply(home, b'', 'portal=1'),
+        reply(form, b'', 'form=2'),
+        reply(home, b'<div id="ybmHeaderUserName"></div>', 'login=3'),
+        response(home + 'ME0002.json', {'serviceUrl': LAUNCH}),
+        reply(LAUNCH, b'', 'b2=4'),
+        response(SHARD + '/b2/p/new', {'feed': {}}),
+        response(pdf, b'%PDF-test'),
+    ]
+    with patch.object(requests.adapters.HTTPAdapter, 'send', side_effect=responses) as transport:
+        with b2cloud.login('customer', 'password', user_agent='Mozilla/5.0 Test') as session:
+            b2cloud.post_new_checkonly(session, [])
+            session.get('https://newb2web.kuronekoyamato.co.jp/b2/p/B2_OKURIJYO')
+
+    sent = [call.args[0] for call in transport.call_args_list]
+    assert [req.url for req in sent[:3]] == [home, form, api]
+    assert all(req.headers['User-Agent'] == 'Mozilla/5.0 Test' for req in sent)
+    assert 'Cookie' not in sent[0].headers
+    assert sent[1].headers['Referer'] == home
+    assert sent[2].headers['Origin'] == PORTAL
+    assert sent[2].headers['Cookie'] == 'portal=1; form=2'
+    assert 'login=3' in sent[3].headers['Cookie']
+    assert sent[-2].headers['Origin'] == SHARD
+    assert sent[-1].url == pdf
+    assert sent[-1].headers['Referer'] == SHARD + '/b2/'
+    assert 'b2=4' in sent[-1].headers['Cookie']
+
+
+def test_failed_portal_request_stops_before_login():
+    failure = response(PORTAL + '/bmypage/', b'')
+    failure.status_code = 403
+    with patch.object(requests.Session, 'request', return_value=failure) as request:
+        with pytest.raises(requests.HTTPError):
+            b2cloud.login('customer', 'password', user_agent='Mozilla/5.0 Test')
+    assert request.call_count == 1
+    assert request.call_args.args == ('GET', PORTAL + '/bmypage/')
