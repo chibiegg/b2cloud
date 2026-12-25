@@ -7,12 +7,15 @@ import urllib.parse
 import lxml.html
 import requests
 
-from b2cloud.adapters import HTTPSAdapter
 from b2cloud.exceptions import B2CloudError, LoginError
 
 # データキャッシュ用
 CACHE = {}
 
+_DEFAULT_USER_AGENT = (
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36'
+)
 _YBM_PORTAL = 'https://bmypage.kuronekoyamato.co.jp'
 _B2_DEFAULT_ORIGIN = 'https://newb2web.kuronekoyamato.co.jp'
 _B2_HOST = re.compile(r'newb2web(?:-s[0-9]+)?\.kuronekoyamato\.co\.jp')
@@ -85,7 +88,7 @@ def _portal_login_headers(session, user_agent):
     # The portal home redirects to the form via HTML meta refresh, not HTTP.
     home = f'{_YBM_PORTAL}/bmypage/'
     form = home + 'servlet/jp.co.kuronekoyamato.wur.hmp.servlet.user.HMPLGI0010JspServlet'
-    session.headers.update({'User-Agent': user_agent, 'Accept-Language': 'ja-JP'})
+    session.headers.update({'User-Agent': user_agent or _DEFAULT_USER_AGENT, 'Accept-Language': 'ja-JP'})
     navigation = {
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
         'Upgrade-Insecure-Requests': '1',
@@ -107,8 +110,8 @@ def login(customer_code: str, customer_password: str, customer_cls_cocde='', log
     """
     ヤマトビジネスメンバーズにログインし、指定サービスへ遷移したセッションを返す。
 
-    user_agent を指定すると、ログイン画面からCookieを取得し、以降も同じUser-Agentを使う。
-    省略時は従来どおり直接ログインする。
+    ログイン画面でCookieを取得し、以降も同じUser-Agentを使う。
+    user_agent には呼び出し元ブラウザのUser-Agentを指定できる。
     """
     data = {
         'quickLoginCheckH': '',
@@ -123,11 +126,7 @@ def login(customer_code: str, customer_password: str, customer_cls_cocde='', log
     url = 'https://bmypageapi.kuronekoyamato.co.jp/bmypageapi/login'
     session = _YamatoSession()
     try:
-        if user_agent:
-            headers = _portal_login_headers(session, user_agent)
-        else:
-            session.mount('https://', HTTPSAdapter())
-            headers = {}
+        headers = _portal_login_headers(session, user_agent)
         response = session.post(url, data=data, headers=headers, timeout=30)
         response.raise_for_status()
         response.encoding = 'shift-jis'
@@ -135,13 +134,12 @@ def login(customer_code: str, customer_password: str, customer_cls_cocde='', log
             raise LoginError('ログインに失敗しました。')
         if not target or target == 'b2cloud':
             _open_b2cloud(session, response)
-            if user_agent:
-                session.headers.update({
-                    'Referer': f'{session.b2_origin}/b2/',
-                    'Sec-Fetch-Site': 'same-origin',
-                    'Sec-Fetch-Mode': 'cors',
-                    'Sec-Fetch-Dest': 'empty',
-                })
+            session.headers.update({
+                'Referer': f'{session.b2_origin}/b2/',
+                'Sec-Fetch-Site': 'same-origin',
+                'Sec-Fetch-Mode': 'cors',
+                'Sec-Fetch-Dest': 'empty',
+            })
         elif target == 'webseikyu':
             # Web請求に移動
             querystr = urllib.parse.urlparse(response.url).query

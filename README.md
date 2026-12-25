@@ -24,9 +24,11 @@ for entry in dm['feed']['entry']:
     print(entry['shipment']['tracking_number'], entry['shipment']['consignee_name'])
 ```
 
-### ブラウザと同じUser-Agentを使う
+### ログイン時のCookieとUser-Agent
 
-`login(..., user_agent=...)` にブラウザのUser-Agentを渡すと、ポータルとログイン画面を順に開き、ヤマトが発行したCookieを同じセッションで引き継ぎます。履歴照会・伝票登録・PDF取得でも同じUser-Agentを送ります。呼び出し元のCookieは不要です。引数を省略すると従来のログイン方法を使います。
+`login()` はポータルとログイン画面を順に開き、ヤマトが発行したCookieを同じセッションで引き継ぎます。呼び出し元のCookieは不要です。
+
+ブラウザから受け取ったUser-Agentを `login(..., user_agent=...)` に渡すと、ログインから履歴照会・伝票登録・PDF取得まで同じ値を使います。省略時や空文字の場合はライブラリ既定のChromeのUser-Agentを使います。
 
 ### 新規に伝票を作成し、データに不備がないかチェックする
 
